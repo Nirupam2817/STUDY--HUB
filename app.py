@@ -20,15 +20,7 @@ SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 BUCKET = "studyhub-pdfs"
 
-SUBJECTS = [
-    "Computer Science",
-    "Information Technology",
-    "Engineering",
-    "Mathematics",
-    "Physics",
-    "Chemistry",
-    "Other"
-]
+SUBJECTS = [ ]
 
 ALLOWED = {
     "pdf", "doc", "docx", "ppt", "pptx", "txt"
