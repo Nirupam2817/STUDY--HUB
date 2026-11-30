@@ -1,169 +1,220 @@
 
 import os
-import sqlite3
+import uuid
 import hmac
-from datetime import datetime
-from flask import Flask, render_template, request, redirect, url_for, send_from_directory, flash
-from werkzeug.utils import secure_filename
+from datetime import datetime, timezone
+
+import requests
+from flask import (
+    Flask, render_template, request, redirect,
+    url_for, flash, abort, send_file
+)
+from io import BytesIO
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("SECRET_KEY", "studyhub-secret-key")
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-UPLOAD_FOLDER = os.path.join(BASE_DIR, "uploads")
-DATABASE = os.path.join(BASE_DIR, "studyhub.db")
+app.secret_key = os.environ.get("SECRET_KEY", "study-hub-key")
+app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024
 
-os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
+SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
+BUCKET = "studyhub-pdfs"
 
-app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
-app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024  # 25 MB per upload
+SUBJECTS = [
+    "Computer Science",
+    "Information Technology",
+    "Engineering",
+    "Mathematics",
+    "Physics",
+    "Chemistry",
+    "Other"
+]
 
-ALLOWED_EXTENSIONS = {"pdf"}
+ALLOWED = {
+    "pdf", "doc", "docx", "ppt", "pptx", "txt"
+}
 
 
-def get_db():
-    conn = sqlite3.connect(DATABASE)
-    conn.row_factory = sqlite3.Row
-    return conn
+def supabase_ready():
+    return bool(SUPABASE_URL and SUPABASE_KEY)
+
+
+def supabase_headers():
+    return {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {SUPABASE_KEY}"
+    }
+
+
+def db_url():
+    return f"{SUPABASE_URL}/rest/v1/materials"
+
+
+def storage_url(path):
+    return (
+        f"{SUPABASE_URL}/storage/v1/object/"
+        f"{BUCKET}/{path}"
+    )
 
 
 def allowed_file(filename):
     return (
-        "." in filename
-        and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
+        "." in filename and
+        filename.rsplit(".", 1)[1].lower() in ALLOWED
     )
 
 
-def init_db():
-    conn = get_db()
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS materials (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            title TEXT NOT NULL,
-            subject TEXT NOT NULL,
-            description TEXT,
-            original_name TEXT NOT NULL,
-            filename TEXT NOT NULL,
-            uploaded_by TEXT,
-            uploaded_at TEXT NOT NULL
-        )
-    """)
-    conn.commit()
-    conn.close()
-
-
-init_db()
+def get_materials():
+    response = requests.get(
+        db_url(),
+        headers=supabase_headers(),
+        params={"select": "*", "order": "id.desc"},
+        timeout=30
+    )
+    response.raise_for_status()
+    return response.json()
 
 
 @app.route("/")
 def home():
-    q = request.args.get("q", "").strip()
-    selected_subject = request.args.get("subject", "").strip()
+    if not supabase_ready():
+        return "Supabase environment variables are missing.", 500
 
-    conn = get_db()
+    try:
+        materials = get_materials()
 
-    # Get all subjects for the filter
-    subjects = [
-        row["subject"]
-        for row in conn.execute(
-            "SELECT DISTINCT subject FROM materials ORDER BY subject"
-        ).fetchall()
-    ]
+        q = request.args.get("q", "").strip()
+        selected_subject = request.args.get("subject", "").strip()
 
-    # Build search conditions
-    conditions = []
-    params = []
+        if selected_subject:
+            materials = [
+                m for m in materials
+                if m.get("subject", "").lower()
+                == selected_subject.lower()
+            ]
 
-    if q:
-        conditions.append("""
-            (
-                title LIKE ?
-                OR subject LIKE ?
-                OR description LIKE ?
-                OR original_name LIKE ?
-            )
-        """)
-        search_term = f"%{q}%"
-        params.extend([search_term] * 4)
+        if q:
+            q_lower = q.lower()
+            materials = [
+                m for m in materials
+                if q_lower in m.get("title", "").lower()
+                or q_lower in m.get("subject", "").lower()
+                or q_lower in m.get("description", "").lower()
+                or q_lower in m.get("original_name", "").lower()
+            ]
 
-    if selected_subject:
-        conditions.append("subject = ?")
-        params.append(selected_subject)
+        available_subjects = sorted({
+            m.get("subject", "")
+            for m in get_materials()
+            if m.get("subject", "")
+        })
 
-    sql = "SELECT * FROM materials"
+        subjects = sorted(set(SUBJECTS + available_subjects))
 
-    if conditions:
-        sql += " WHERE " + " AND ".join(conditions)
+        return render_template(
+            "index.html",
+            materials=materials,
+            subjects=subjects,
+            count=len(get_materials()),
+            q=q,
+            selected_subject=selected_subject
+        )
 
-    sql += " ORDER BY id DESC"
-
-    materials = conn.execute(sql, params).fetchall()
-
-    count = conn.execute(
-        "SELECT COUNT(*) FROM materials"
-    ).fetchone()[0]
-
-    conn.close()
-
-    return render_template(
-        "index.html",
-        materials=materials,
-        subjects=subjects,
-        count=count,
-        q=q,
-        selected_subject=selected_subject
-    )
+    except Exception as e:
+        return f"Unable to load Study Hub: {e}", 500
 
 
 @app.route("/upload", methods=["POST"])
 def upload():
+    if not supabase_ready():
+        return "Supabase is not configured.", 500
+
+    file = request.files.get("file")
+
     title = request.form.get("title", "").strip()
     subject = request.form.get("subject", "").strip()
     uploaded_by = request.form.get("uploaded_by", "").strip()
     description = request.form.get("description", "").strip()
-    file = request.files.get("file")
 
-    if not title or not subject or not file or not file.filename:
-        flash("Please fill in the required fields and select a PDF.")
+    if not file or not file.filename:
+        flash("Please select a file.")
+        return redirect(url_for("home"))
+
+    if not title or not subject:
+        flash("Please enter a title and subject.")
         return redirect(url_for("home"))
 
     if not allowed_file(file.filename):
-        flash("Only PDF files are allowed.")
+        flash("File type not supported.")
         return redirect(url_for("home"))
 
-    original_name = secure_filename(file.filename)
+    original_name = file.filename
+    extension = original_name.rsplit(".", 1)[1].lower()
 
-    # Unique filename to avoid overwriting existing uploads
-    filename = f"{datetime.now().strftime('%Y%m%d%H%M%S%f')}_{original_name}"
-    filepath = os.path.join(UPLOAD_FOLDER, filename)
+    unique_filename = f"{uuid.uuid4().hex}.{extension}"
 
-    file.save(filepath)
+    file_path = unique_filename
+
+    file_bytes = file.read()
+
+    if not file_bytes:
+        flash("The file is empty.")
+        return redirect(url_for("home"))
+
+    storage_headers = supabase_headers()
+    storage_headers["Content-Type"] = (
+        file.mimetype or "application/octet-stream"
+    )
+    storage_headers["x-upsert"] = "false"
 
     try:
-        conn = get_db()
-        conn.execute("""
-            INSERT INTO materials
-            (title, subject, description, original_name,
-             filename, uploaded_by, uploaded_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (
-            title,
-            subject,
-            description,
-            original_name,
-            filename,
-            uploaded_by,
-            datetime.now().strftime("%d-%m-%Y %H:%M")
-        ))
+        upload_response = requests.post(
+            storage_url(file_path),
+            headers=storage_headers,
+            data=file_bytes,
+            timeout=120
+        )
 
-        conn.commit()
-        conn.close()
+        upload_response.raise_for_status()
 
-        flash("Study material uploaded successfully!")
+        record = {
+            "title": title,
+            "subject": subject,
+            "description": description,
+            "original_name": original_name,
+            "filename": file_path,
+            "uploaded_by": uploaded_by,
+            "uploaded_at": datetime.now(
+                timezone.utc
+            ).isoformat()
+        }
+
+        insert_headers = supabase_headers()
+        insert_headers["Content-Type"] = "application/json"
+        insert_headers["Prefer"] = "return=representation"
+
+        db_response = requests.post(
+            db_url(),
+            headers=insert_headers,
+            json=record,
+            timeout=30
+        )
+
+        db_response.raise_for_status()
+
+        flash("Material uploaded successfully!")
 
     except Exception as e:
-        if os.path.exists(filepath):
-            os.remove(filepath)
+        # Remove uploaded file if database insertion fails
+        try:
+            requests.delete(
+                storage_url(file_path),
+                headers=supabase_headers(),
+                timeout=30
+            )
+        except Exception:
+            pass
+
         flash(f"Upload failed: {e}")
 
     return redirect(url_for("home"))
@@ -171,67 +222,124 @@ def upload():
 
 @app.route("/download/<int:item_id>")
 def download(item_id):
-    conn = get_db()
-    material = conn.execute(
-        "SELECT filename, original_name FROM materials WHERE id = ?",
-        (item_id,)
-    ).fetchone()
-    conn.close()
+    if not supabase_ready():
+        abort(500)
 
-    if material is None:
-        return "File not found", 404
+    try:
+        response = requests.get(
+            db_url(),
+            headers=supabase_headers(),
+            params={
+                "select": "*",
+                "id": f"eq.{item_id}"
+            },
+            timeout=30
+        )
 
-    return send_from_directory(
-        app.config["UPLOAD_FOLDER"],
-        material["filename"],
-        as_attachment=True,
-        download_name=material["original_name"]
-    )
+        response.raise_for_status()
+        records = response.json()
+
+        if not records:
+            abort(404)
+
+        material = records[0]
+
+        path = material.get("filename", "")
+
+        file_response = requests.get(
+            storage_url(path),
+            headers=supabase_headers(),
+            timeout=120
+        )
+
+        file_response.raise_for_status()
+
+        return send_file(
+            BytesIO(file_response.content),
+            download_name=material.get(
+                "original_name", "download"
+            ),
+            as_attachment=True
+        )
+
+    except requests.RequestException:
+        abort(404)
 
 
 @app.route("/delete/<int:item_id>", methods=["POST"])
 def delete_material(item_id):
     password = request.form.get("password", "")
-    delete_password = os.environ.get("DELETE_PASSWORD", "")
+    expected_password = os.environ.get(
+        "DELETE_PASSWORD", ""
+    )
 
-    if not delete_password:
-        flash("Delete password has not been configured.")
+    if not expected_password:
+        flash("Delete password is not configured.")
         return redirect(url_for("home"))
 
-    if not hmac.compare_digest(password, delete_password):
+    if not hmac.compare_digest(
+        password, expected_password
+    ):
         flash("Incorrect delete password.")
         return redirect(url_for("home"))
 
-    conn = get_db()
+    try:
+        response = requests.get(
+            db_url(),
+            headers=supabase_headers(),
+            params={
+                "select": "*",
+                "id": f"eq.{item_id}"
+            },
+            timeout=30
+        )
 
-    material = conn.execute(
-        "SELECT filename FROM materials WHERE id = ?",
-        (item_id,)
-    ).fetchone()
+        response.raise_for_status()
+        records = response.json()
 
-    if material is None:
-        conn.close()
-        flash("Material not found.")
-        return redirect(url_for("home"))
+        if not records:
+            flash("Material not found.")
+            return redirect(url_for("home"))
 
-    filepath = os.path.join(UPLOAD_FOLDER, material["filename"])
+        material = records[0]
+        file_path = material.get("filename", "")
 
-    conn.execute("DELETE FROM materials WHERE id = ?", (item_id,))
-    conn.commit()
-    conn.close()
+        # Delete the file from Storage
+        storage_response = requests.delete(
+            storage_url(file_path),
+            headers=supabase_headers(),
+            timeout=30
+        )
 
-    if os.path.exists(filepath):
-        os.remove(filepath)
+        storage_response.raise_for_status()
 
-    flash("Material deleted successfully.")
+        # Delete the database record
+        delete_response = requests.delete(
+            db_url(),
+            headers=supabase_headers(),
+            params={"id": f"eq.{item_id}"},
+            timeout=30
+        )
+
+        delete_response.raise_for_status()
+
+        flash("Material deleted successfully.")
+
+    except Exception as e:
+        flash(f"Deletion failed: {e}")
+
     return redirect(url_for("home"))
 
 
 @app.errorhandler(413)
 def too_large(e):
-    flash("The PDF is too large. Maximum upload size is 25 MB.")
-    return redirect(url_for("home"))
+    return "File is too large. Maximum size is 20 MB.", 413
+
+
+@app.errorhandler(404)
+def not_found(e):
+    return render_template("404.html"), 404
 
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run()
